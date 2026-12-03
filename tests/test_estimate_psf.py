@@ -124,3 +124,19 @@ def test_subpixel_shift_recovers_known_shift():
     shift = np.array([0.3, -0.4, 0.25])
     estimate = shift_between(gaussian_psf(shift), gaussian_psf())
     np.testing.assert_allclose(estimate, -shift, atol=0.05)
+
+
+@pytest.mark.parametrize("position", [(2, 5, 5), (10, 22, 22)])
+def test_hot_pixel_does_not_corrupt_psf(beads, position):
+    # One saturated voxel in one bead, far from or next to the core.
+    corrupted = beads.copy()
+    corrupted[0][position] = 65535
+    truth = gaussian_psf()
+    assert np.abs(average_bead_psfs(corrupted) - truth).sum() < 0.05
+
+
+def test_nan_input_raises(beads):
+    corrupted = beads.copy()
+    corrupted[0, 0, 0, 0] = np.nan
+    with pytest.raises(ValueError):
+        average_bead_psfs(corrupted)

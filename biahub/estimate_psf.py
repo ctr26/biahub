@@ -65,6 +65,33 @@ def _centring_shift(zyx_data: np.ndarray, fraction: float = 0.1) -> np.ndarray:
     return np.array([n // 2 for n in zyx_data.shape]) - np.array(centroid)
 
 
+def _find_hot_voxels(
+    zyx_data: np.ndarray, noise_sigma: float, ratio: float = 4.0, n_sigma: float = 5.0
+) -> tuple[tuple[np.ndarray, ...], np.ndarray]:
+    """Find isolated hot voxels in a background-subtracted patch.
+
+    A voxel is hot if it exceeds ``ratio`` x the brightest of its 26 neighbours
+    (floored at 0) plus ``n_sigma`` x the noise. A Nyquist-sampled PSF peak never
+    does, since its neighbours hold a sizeable fraction of its intensity; a hot or
+    saturated camera pixel, or a cosmic-ray hit, does. Returns the hot voxels'
+    indices and replacement values (the median of their neighbours).
+    """
+    footprint = np.ones((3,) * zyx_data.ndim, dtype=bool)
+    footprint[(1,) * zyx_data.ndim] = False
+    neighbour_max = ndimage.maximum_filter(zyx_data, footprint=footprint, mode="nearest")
+    hot = zyx_data > ratio * np.clip(neighbour_max, 0, None) + n_sigma * noise_sigma
+    index = np.nonzero(hot)
+    padded = np.pad(zyx_data, 1, mode="edge")
+    values = np.array(
+        [
+            np.median(padded[tuple(slice(c, c + 3) for c in voxel)][footprint])
+            for voxel in zip(*index, strict=True)
+        ],
+        dtype=np.float32,
+    )
+    return index, values
+
+
 def average_bead_psfs(
     bzyx_data: np.ndarray,
     border_width: int = 2,
@@ -85,6 +112,8 @@ def average_bead_psfs(
     1. Remove each bead's own background (median of its border shell) *before*
        anything else. This assumes the border holds no PSF signal, so patches
        should be at least ~2x the PSF extent (the default patch is 101 voxels).
+       Isolated hot voxels (hot or saturated camera pixels) are replaced by the
+       median of their neighbours, since one can otherwise dominate the sum.
     2. Register beads with sub-voxel precision by cross-correlation against a
        template: the running sum, moved so its centre of mass (above 10% of the
        peak) sits at the patch centre, index n // 2. Refined once.
@@ -122,14 +151,25 @@ def average_bead_psfs(
     np.ndarray
         Averaged PSF, shape (Z, Y, X), float32, non-negative, summing to 1.
     """
-    backgrounds = [np.median(_border_shell(bead, border_width)) for bead in bzyx_data]
+    if not np.all(np.isfinite(bzyx_data)):
+        raise ValueError("Bead patches contain NaN or infinite values.")
+    backgrounds = []
+    hot_voxels = []
+    for bead in bzyx_data:
+        shell = _border_shell(bead, border_width)
+        backgrounds.append(np.median(shell))
+        noise_sigma = 1.4826 * np.median(np.abs(shell - backgrounds[-1]))
+        hot_voxels.append(_find_hot_voxels(bead - backgrounds[-1], noise_sigma))
 
-    def bead_ft(i):
-        return fft.fftn(bzyx_data[i].astype(np.float32) - backgrounds[i], workers=-1)
+    def cleaned_bead(i):
+        bead = bzyx_data[i].astype(np.float32) - backgrounds[i]
+        index, value = hot_voxels[i]
+        bead[index] = value
+        return bead
 
     psf = np.zeros(bzyx_data.shape[1:], dtype=np.float64)
     for i in range(len(bzyx_data)):
-        psf += bzyx_data[i] - backgrounds[i]
+        psf += cleaned_bead(i)
     if register:
         for _ in range(2):  # register to the unregistered sum, then refine once
             template_ft = fft.fftn(
@@ -138,7 +178,7 @@ def average_bead_psfs(
             )
             psf = np.zeros_like(psf)
             for i in range(len(bzyx_data)):
-                ft = bead_ft(i)
+                ft = fft.fftn(cleaned_bead(i), workers=-1)
                 psf += _fourier_shift(ft, _subpixel_shift(ft, template_ft))
 
     shell = _border_shell(psf, border_width)
